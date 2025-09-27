@@ -1,11 +1,10 @@
 use hashbrown::HashMap;
+use memmap2::Mmap;
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Seek, SeekFrom};
 use std::sync::{Arc, mpsc};
 use std::{fmt, thread};
 
-// Please don't read this code, I wrote it as a counter-example like I had to sabotage myself
 pub fn solve_fast(filename: String) -> Result<String, Box<dyn std::error::Error>> {
     let workers = thread::available_parallelism()?.get() as u64;
 
@@ -31,7 +30,7 @@ pub fn solve_fast(filename: String) -> Result<String, Box<dyn std::error::Error>
         let filename = Arc::clone(&filename);
         let tx = tx.clone();
 
-        thread::spawn(move || chunk_processor(filename, start, end, tx));
+        thread::spawn(move || mmap_chunk_processor(filename, start, end, tx));
     }
 
     drop(tx);
@@ -81,79 +80,74 @@ pub struct StationResult {
     pub maximum: i32,
 }
 
-fn chunk_processor(
+fn mmap_chunk_processor(
     filename: Arc<String>,
     start: u64,
     end: u64,
     tx: mpsc::Sender<HashMap<Box<[u8]>, StationResult>>,
 ) {
-    let chunk_stations = process_chunk(filename, start, end).unwrap();
+    let file = File::open(&*filename).unwrap();
+    let mmap = unsafe { Mmap::map(&file).unwrap() };
+
+    let chunk_stations = process_mmap_chunk(&mmap, start as usize, end as usize).unwrap();
     tx.send(chunk_stations).unwrap();
 }
 
-fn process_chunk(
-    filename: Arc<String>,
-    start: u64,
-    end: u64,
+fn process_mmap_chunk(
+    mmap: &Mmap,
+    start: usize,
+    end: usize,
 ) -> Result<HashMap<Box<[u8]>, StationResult>, Box<dyn std::error::Error>> {
     let mut station_map = HashMap::<Box<[u8]>, StationResult>::default();
 
-    let mut file = File::open(&*filename)?;
-    let mut total_read_bytes = 0;
+    let mut pos = start;
 
-    file.seek(SeekFrom::Start(start))?;
-    let mut reader = BufReader::new(file);
-
-    if start > 0 {
-        total_read_bytes += reader.skip_until(b'\n')?;
+    if start > 0 && mmap[start - 1] as char != '\n' {
+        if let Some(newline_pos) = mmap[start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| start + i)
+        {
+            pos = newline_pos + 1;
+        } else {
+            return Ok(station_map);
+        }
     }
 
-    let mut line_buffer = Vec::with_capacity(1024);
+    while pos < end {
+        let newline_pos = mmap[pos..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .map(|i| pos + i)
+            .unwrap_or(end);
 
-    loop {
-        if start + total_read_bytes as u64 > end {
-            break;
+        let line = &mmap[pos..newline_pos];
+
+        if line.is_empty() {
+            pos = newline_pos + 1;
+            continue;
         }
 
-        line_buffer.clear();
-        let bytes_read = reader.read_until(b'\n', &mut line_buffer)?;
+        if let Some((station_name, temp_str)) = parse_line(line) {
+            let temperature = parse_temp(temp_str);
 
-        // EOF
-        if bytes_read == 0 {
-            break;
+            station_map
+                .entry_ref(station_name)
+                .and_modify(|station| {
+                    station.total += temperature;
+                    station.count += 1;
+                    station.minimum = station.minimum.min(temperature);
+                    station.maximum = station.maximum.max(temperature);
+                })
+                .or_insert(StationResult {
+                    total: temperature,
+                    count: 1,
+                    minimum: temperature,
+                    maximum: temperature,
+                });
         }
 
-        // Quick trimming
-        if line_buffer.last() == Some(&b'\n') {
-            line_buffer.pop();
-        }
-
-        let (station_name, temperature) = match parse_line(&line_buffer) {
-            Some((station_name, temp_str)) => (station_name, temp_str),
-            None => {
-                total_read_bytes += bytes_read;
-                continue;
-            }
-        };
-
-        let temperature = parse_temp(temperature);
-
-        station_map
-            .entry_ref(station_name)
-            .and_modify(|station| {
-                station.total += temperature;
-                station.count += 1;
-                station.minimum = station.minimum.min(temperature);
-                station.maximum = station.maximum.max(temperature);
-            })
-            .or_insert(StationResult {
-                total: temperature,
-                count: 1,
-                minimum: temperature,
-                maximum: temperature,
-            });
-
-        total_read_bytes += bytes_read;
+        pos = newline_pos + 1;
     }
 
     Ok(station_map)
